@@ -307,8 +307,16 @@ class TTS(tts.TTS):
 
     def stream(
         self, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
-    ) -> SynthesizeStream:
-        stream = SynthesizeStream(tts=self, conn_options=conn_options)
+    ) -> tts.SynthesizeStream:
+        # The Eleven v3 family (eleven_v3 / eleven_v3_conversational) is not
+        # supported on the text-to-speech multi-stream-input websocket; it is
+        # exposed only through the text-to-dialogue stream-input websocket.
+        # Route v3 there transparently so selection stays purely by model_id.
+        stream: tts.SynthesizeStream
+        if str(self._opts.model).startswith("eleven_v3"):
+            stream = DialogueStream(tts=self, conn_options=conn_options)
+        else:
+            stream = SynthesizeStream(tts=self, conn_options=conn_options)
         self._streams.add(stream)
         return stream
 
@@ -504,6 +512,148 @@ class SynthesizeStream(tts.SynthesizeStream):
                 with contextlib.suppress(Exception):
                     connection.close_context(self._context_id)
             await sent_tokenizer_stream.aclose()
+
+
+class DialogueStream(tts.SynthesizeStream):
+    """Streamed API using the text-to-dialogue stream-input websocket.
+
+    The Eleven v3 family (``eleven_v3`` / ``eleven_v3_conversational``) is not
+    supported on the text-to-speech ``multi-stream-input`` websocket used by
+    :class:`SynthesizeStream`. ElevenLabs exposes it through the text-to-dialogue
+    ``stream-input`` websocket, which accepts incremental text per registered
+    voice and is therefore usable for live agents. This implementation registers
+    a single voice (conversational use); ``eleven_v3`` supports up to 10 voices
+    but only one is used here.
+
+    https://elevenlabs.io/docs/api-reference/text-to-dialogue/ttd-websocket
+    """
+
+    def __init__(self, *, tts: TTS, conn_options: APIConnectOptions):
+        super().__init__(tts=tts, conn_options=conn_options)
+        self._tts: TTS = tts
+        self._opts = replace(tts._opts)
+
+    async def _run(self, output_emitter: tts.AudioEmitter) -> None:
+        request_id = utils.shortuuid()
+        sent_tokenizer_stream = self._opts.word_tokenizer.stream()
+
+        output_emitter.initialize(
+            request_id=request_id,
+            sample_rate=self._opts.sample_rate,
+            num_channels=1,
+            stream=True,
+            mime_type=_encoding_to_mimetype(self._opts.encoding),
+        )
+        # Exactly one segment per stream instance (multi-segment is deprecated in
+        # the base class), so a single start/end_segment pair is correct.
+        output_emitter.start_segment(segment_id=request_id)
+
+        try:
+            ws = await asyncio.wait_for(
+                self._tts._ensure_session().ws_connect(
+                    _dialogue_stream_url(self._opts),
+                    headers={AUTHORIZATION_HEADER: self._opts.api_key},
+                ),
+                self._conn_options.timeout,
+            )
+        except asyncio.TimeoutError as e:
+            raise APITimeoutError() from e
+        except Exception as e:
+            raise APIConnectionError("could not connect to ElevenLabs") from e
+
+        async def _input_task() -> None:
+            async for data in self._input_ch:
+                if isinstance(data, self._FlushSentinel):
+                    sent_tokenizer_stream.flush()
+                    continue
+                sent_tokenizer_stream.push_text(data)
+            sent_tokenizer_stream.end_input()
+
+        async def _send_task() -> None:
+            # First message registers the single voice (+ optional settings).
+            # voice_settings / pronunciation dictionaries are accepted only here.
+            voice_settings = (
+                _strip_nones(dataclasses.asdict(self._opts.voice_settings))
+                if is_given(self._opts.voice_settings)
+                else None
+            )
+            first: dict[str, Any] = {"voices": [self._opts.voice_id]}
+            if voice_settings:
+                first["voice_settings"] = voice_settings
+            if is_given(self._opts.pronunciation_dictionary_locators):
+                first["pronunciation_dictionary_locators"] = [
+                    {
+                        "pronunciation_dictionary_id": loc.pronunciation_dictionary_id,
+                        "version_id": loc.version_id,
+                    }
+                    for loc in self._opts.pronunciation_dictionary_locators
+                ]
+            await ws.send_str(json.dumps(first))
+
+            async for data in sent_tokenizer_stream:
+                # Trailing space keeps word boundaries intact as the server
+                # concatenates successive inputs.
+                await ws.send_str(
+                    json.dumps(
+                        {
+                            "inputs": [
+                                {
+                                    "text": f"{data.token} ",
+                                    "voice_id": self._opts.voice_id,
+                                }
+                            ]
+                        }
+                    )
+                )
+                self._mark_started()
+
+            # Flush buffers, emit remaining audio, send is_final, then close.
+            await ws.send_str(json.dumps({"close_socket": True}))
+
+        async def _recv_task() -> None:
+            while True:
+                msg = await ws.receive()
+                if msg.type in (
+                    aiohttp.WSMsgType.CLOSED,
+                    aiohttp.WSMsgType.CLOSE,
+                    aiohttp.WSMsgType.CLOSING,
+                ):
+                    raise APIStatusError(
+                        "ElevenLabs dialogue websocket closed before is_final",
+                        request_id=request_id,
+                    )
+                if msg.type != aiohttp.WSMsgType.TEXT:
+                    continue
+
+                payload = json.loads(msg.data)
+                if payload.get("error"):
+                    raise APIStatusError(
+                        payload.get("message") or str(payload.get("error")),
+                        status_code=int(payload.get("code") or -1),
+                        request_id=request_id,
+                        body=msg.data,
+                    )
+
+                audio_b64 = payload.get("audio")
+                if audio_b64:
+                    output_emitter.push(base64.b64decode(audio_b64))
+
+                if payload.get("is_final"):
+                    break
+
+        input_t = asyncio.create_task(_input_task())
+        send_t = asyncio.create_task(_send_task())
+        recv_t = asyncio.create_task(_recv_task())
+        try:
+            await asyncio.gather(send_t, recv_t)
+        except asyncio.TimeoutError as e:
+            raise APITimeoutError() from e
+        finally:
+            output_emitter.end_segment()
+            await utils.aio.gracefully_cancel(input_t, send_t, recv_t)
+            await sent_tokenizer_stream.aclose()
+            with contextlib.suppress(Exception):
+                await ws.close()
 
 
 @dataclass
@@ -921,6 +1071,20 @@ def _multi_stream_url(opts: _TTSOptions) -> str:
         params.append(f"auto_mode={str(opts.auto_mode).lower()}")
     url += "&".join(params)
     return url
+
+
+def _dialogue_stream_url(opts: _TTSOptions) -> str:
+    # Text-to-dialogue stream-input websocket (Eleven v3 family). Unlike the
+    # text-to-speech endpoints, the voice is registered in the first message
+    # rather than in the URL path.
+    base_url = opts.base_url.replace("https://", "wss://").replace("http://", "ws://")
+    params = [f"model_id={opts.model}", f"output_format={opts.encoding}"]
+    if is_given(opts.language):
+        params.append(f"language_code={opts.language.language}")
+    params.append(f"apply_text_normalization={opts.apply_text_normalization}")
+    if opts.sync_alignment:
+        params.append("sync_alignment=true")
+    return f"{base_url}/text-to-dialogue/stream-input?" + "&".join(params)
 
 
 def _to_timed_words(
