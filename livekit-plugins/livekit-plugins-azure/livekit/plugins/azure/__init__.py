@@ -22,13 +22,21 @@ import typing
 
 from . import responses
 from .stt import STT, SpeechStream
-from .tts import TTS
+from .tts import TTS, SynthesizeStream
 from .version import __version__
 
 if typing.TYPE_CHECKING:
     from . import realtime
 
-__all__ = ["STT", "SpeechStream", "TTS", "realtime", "responses", "__version__"]
+__all__ = [
+    "STT",
+    "SpeechStream",
+    "TTS",
+    "SynthesizeStream",
+    "realtime",
+    "responses",
+    "__version__",
+]
 
 from livekit.agents import Plugin
 
